@@ -157,6 +157,8 @@ export default function useTableFetch<T>(
       externalParams?: { query: Record<string, any>; loadmore?: boolean },
       polling = false
     ) => {
+      // The search debounce can fire after the page was left.
+      if (!mountedRef.current) return false;
       const requestId = ++requestIdRef.current;
       forbiddenRef.current = false;
       const watchChanges: WatchChanges<T> = new Map();
@@ -349,8 +351,11 @@ export default function useTableFetch<T>(
     chunkRequestRef.current?.current?.cancel?.();
   };
 
+  const canStartUpdates = () =>
+    mountedRef.current && !pausedRef.current && !forbiddenRef.current;
+
   const createTableListChunkRequest = async (params?: any) => {
-    if (!API || !watch || pausedRef.current || forbiddenRef.current) return;
+    if (!API || !watch || !canStartUpdates()) return;
     cancelChunkRequest();
     const generation = watchGenerationRef.current;
     try {
@@ -400,22 +405,8 @@ export default function useTableFetch<T>(
 
   const resumeRequestsOnPageActive = useMemoizedFn(async () => {
     pausedRef.current = false;
-    const generation = watchGenerationRef.current;
     // queryParamsRef, not queryParams: the current page/filters must survive
-    const request = fetchData({ query: { ...queryParamsRef.current } }, true);
-    const requestId = requestIdRef.current;
-    const loaded = await request;
-    if (forbiddenRef.current) return;
-    if (mountedRef.current && generation === watchGenerationRef.current) {
-      createTableListChunkRequest(queryParamsRef.current);
-      fetchAPIWithPolling(queryParamsRef.current);
-    }
-    // DELETE events missed while hidden are never re-sent, so rows kept by a
-    // failed refresh need one more list request to drop deleted ones. Hiding,
-    // leaving or a newer request makes that unnecessary.
-    if (watch && !loaded && requestId === requestIdRef.current) {
-      debounceFetchData();
-    }
+    await fetchAndStartUpdates({ ...queryParamsRef.current }, { resume: true });
   });
 
   const fetchAPIWithPolling = async (params: any) => {
@@ -436,6 +427,37 @@ export default function useTableFetch<T>(
     }, 5000);
   };
 
+  // Starts live updates once the list request they follow has settled, whatever
+  // its result, unless they were stopped or replaced in the meantime.
+  const fetchAndStartUpdates = async (
+    query: Record<string, any>,
+    options: { resume?: boolean; delay?: number } = {}
+  ) => {
+    const generation = watchGenerationRef.current;
+    const request = fetchData({ query }, options.resume);
+    const requestId = requestIdRef.current;
+    const loaded = await request;
+    const start = () => {
+      if (!canStartUpdates()) return;
+      if (generation === watchGenerationRef.current) {
+        createTableListChunkRequest(query);
+        // Otherwise polling follows the query params, see the effect below.
+        if (options.resume) fetchAPIWithPolling(queryParamsRef.current);
+      }
+      // Watch events alone cannot correct a list whose request failed: deletions
+      // missed while hidden are never re-sent, and lists that merge CREATE fill
+      // up with replayed rows. A newer request makes the retry unnecessary.
+      if (watch && !loaded && requestId === requestIdRef.current) {
+        debounceFetchData();
+      }
+    };
+    if (options.delay) {
+      timerIDRef.current = setTimeout(start, options.delay);
+    } else {
+      start();
+    }
+  };
+
   // for filters change
   const handleQueryChange = async (
     params: any,
@@ -445,17 +467,13 @@ export default function useTableFetch<T>(
   ) => {
     cancelDebouncedFetch();
     if (!options?.paginate) cancelChunkRequest();
-    const generation = watchGenerationRef.current;
     const newQueryParams = { ...queryParamsRef.current, ...params };
     queryParamsRef.current = newQueryParams;
     setQueryParams(newQueryParams);
-    await fetchData({ query: newQueryParams });
-    if (
-      watch &&
-      !options?.paginate &&
-      generation === watchGenerationRef.current
-    ) {
-      createTableListChunkRequest(newQueryParams);
+    if (options?.paginate) {
+      await fetchData({ query: newQueryParams });
+    } else {
+      await fetchAndStartUpdates(newQueryParams);
     }
   };
 
@@ -588,19 +606,10 @@ export default function useTableFetch<T>(
     const init = async () => {
       if (hasInitRef.current) return;
       hasInitRef.current = true;
-      const generation = watchGenerationRef.current;
-      await fetchData({
-        query: { ...queryParamsRef.current, ...pagination }
-      });
-      if (!mountedRef.current || generation !== watchGenerationRef.current) {
-        return;
-      }
-
-      timerIDRef.current = setTimeout(() => {
-        if (mountedRef.current) {
-          createTableListChunkRequest();
-        }
-      }, 200);
+      await fetchAndStartUpdates(
+        { ...queryParamsRef.current, ...pagination },
+        { delay: 200 }
+      );
     };
 
     init();

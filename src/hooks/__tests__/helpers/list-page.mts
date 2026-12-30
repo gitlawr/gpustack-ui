@@ -45,6 +45,8 @@ export const CapturedTable = (props: any) => {
   return null;
 };
 export const latestTable = () => tableProps;
+/** Reopens a `useWatchList` watch after the page was hidden. */
+export const resumeWatchList = mock.fn();
 
 function useLatestCallback(fn: (...args: any[]) => any) {
   const latest = useRef(fn);
@@ -150,7 +152,7 @@ mock.module('@gpustack/core-ui', {
     useWatchList: () => ({
       watchDataList: [],
       cancelRequestsOnPageInactive: empty,
-      resumeRequestsOnPageActive: empty
+      resumeRequestsOnPageActive: resumeWatchList
     })
   }
 });

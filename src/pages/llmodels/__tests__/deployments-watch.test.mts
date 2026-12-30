@@ -10,12 +10,14 @@ import {
   mountPage,
   queryList,
   record,
+  resumeWatchList,
   stubModules,
   subscriptions,
   testWatchCreate,
   watchEvent
 } from '../../../hooks/__tests__/helpers/list-page.mts';
 
+const queryInstances = mock.fn(async (): Promise<any> => ({ items: [] }));
 mock.module('@/pages/model-routes/apis', {
   namedExports: { MODEL_ROUTE_TARGETS: '/model-route-targets' }
 });
@@ -24,7 +26,7 @@ stubModules(import.meta.url, {
     namedExports: {
       MODELS_API: '/models',
       MODEL_INSTANCE_API: '/model-instances',
-      queryModelsInstances: async () => ({ items: [] }),
+      queryModelsInstances: queryInstances,
       queryModelsList: queryList
     }
   },
@@ -57,6 +59,7 @@ async function mount(
   });
   assert.equal(h.requests, 1);
   return Object.assign(h, {
+    ref,
     hidePage: () => act(async () => ref.current.cancelRequestsOnPageInactive()),
     showPage: () => act(async () => ref.current.resumeRequestsOnPageActive())
   });
@@ -412,4 +415,86 @@ test('a forbidden refetch leaves the running watch alone', async (t) => {
   await h.advance(1000);
   assert.equal(modelWatches(), 1);
   assert.deepEqual(h.ids, [4, 3]);
+});
+
+const typeSearch = (value: string) =>
+  latestTable().handleNameChange({ target: { value } });
+
+test('a search replacing the resume request keeps its own watch', async (t) => {
+  const h = await mount(t);
+  typeSearch('old');
+  await h.advance(350);
+  assert.equal(watchUrl(), '/models?search=old');
+  await h.hidePage();
+  const slow = deferred();
+  h.respond(() => slow.promise);
+  await h.showPage();
+  h.respond(null);
+
+  // Outside `act`: the cancelled resume request settles before the page renders
+  // the new query.
+  typeSearch('');
+  t.mock.timers.tick(350);
+  slow.reject(new Error('canceled'));
+  await new Promise((resolve) => setImmediate(resolve));
+  await h.advance(5000);
+  assert.equal(watchUrl(), '/models?');
+  assert.equal(latestTable().queryParams.search, '');
+});
+
+test('a search applied just before the first watch opens keeps its own watch', async (t) => {
+  // The watch is due 1000 ms after the load, the search one millisecond before.
+  const h = await mountPage(t, Deployments, {
+    records: ids(1, 2, 3),
+    watchDelay: 449
+  });
+  typeSearch('new');
+  // Outside `act`, so that both timers run before the page renders.
+  t.mock.timers.tick(351);
+  await h.advance(5000);
+  assert.equal(watchUrl(), '/models?search=new');
+});
+
+test('leaving the page before a typed search is applied opens no watch', async (t) => {
+  const h = await mount(t);
+  typeSearch('late');
+  await h.advance(100);
+  await h.dispose();
+  const before = subscriptions.length;
+  await h.advance(20000);
+  assert.equal(subscriptions.length, before);
+});
+
+const instanceWatches = () =>
+  subscriptions.filter((item) => item.url === '/model-instances').length;
+
+for (const leave of ['hidePage', 'dispose'] as const) {
+  test(`${leave === 'dispose' ? 'leaving' : 'hiding'} the page during a resume opens no instance or target watch`, async (t) => {
+    const h = await mount(t);
+    await h.hidePage();
+    const before = instanceWatches();
+    const slow = deferred();
+    queryInstances.mock.mockImplementationOnce(() => slow.promise);
+    resumeWatchList.mock.resetCalls();
+    await act(async () => void h.ref.current.resumeRequestsOnPageActive());
+    await h[leave]();
+    slow.reject(new Error('canceled'));
+    await h.advance(5000);
+    assert.equal(instanceWatches(), before);
+    assert.equal(resumeWatchList.mock.callCount(), 0);
+  });
+}
+
+test('hiding the page before the first watch opens no instance watch', async (t) => {
+  const ref = createRef<any>();
+  const h = await mountPage(t, Deployments, {
+    records: ids(1, 2, 3),
+    watchDelay: 0,
+    ref
+  });
+  await act(async () => ref.current.cancelRequestsOnPageInactive());
+  await h.advance(5000);
+  assert.equal(instanceWatches(), 0);
+  await act(async () => ref.current.resumeRequestsOnPageActive());
+  assert.equal(instanceWatches(), 1);
 });

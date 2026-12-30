@@ -335,6 +335,12 @@ const Models = forwardRef((props, ref) => {
     chunkRequedtRef.current?.current?.cancel?.();
   };
 
+  // For a watch that follows an earlier list request. A filter change opens its
+  // own watch at once, maybe before `queryParams` is updated: leave that alone.
+  const startModelsWatch = (watchId: number) => {
+    if (watchId === modelsWatchId.current) void createModelsChunkRequest();
+  };
+
   const createModelsChunkRequest = useMemoizedFn(
     async (params?: {
       search: string;
@@ -379,6 +385,7 @@ const Models = forwardRef((props, ref) => {
   const createModelsInstanceChunkRequest = useMemoizedFn(async () => {
     chunkInstanceRequedtRef.current?.current?.cancel?.();
     cacheInsDataListRef.current = [];
+    if (isPageHidden.current) return;
     try {
       chunkInstanceRequedtRef.current = setModelInstanceChunkRequest({
         url: `${MODEL_INSTANCE_API}`,
@@ -413,13 +420,16 @@ const Models = forwardRef((props, ref) => {
 
   const resumeRequestsOnPageActive = useMemoizedFn(async () => {
     isPageHidden.current = false;
+    const watchId = modelsWatchId.current;
     void fetchData({ loadingVal: false }).then((keptStaleRows) => {
       // DELETE events missed while hidden are never re-sent, so kept rows need
       // one more list request to drop deleted ones.
       if (keptStaleRows) scheduleListRefresh();
-      void createModelsChunkRequest();
+      startModelsWatch(watchId);
     });
     await getAllModelInstances();
+    // Hidden again, or left, while the instances were loading.
+    if (isPageHidden.current) return;
     await createModelsInstanceChunkRequest();
     await resumeTargetsWatch();
   });
@@ -565,11 +575,12 @@ const Models = forwardRef((props, ref) => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const init = async () => {
+      const watchId = modelsWatchId.current;
       await fetchData();
       if (disposed || isPageHidden.current) return;
       timer = setTimeout(() => {
         createModelsInstanceChunkRequest();
-        createModelsChunkRequest();
+        startModelsWatch(watchId);
       }, 1000);
     };
     void init();

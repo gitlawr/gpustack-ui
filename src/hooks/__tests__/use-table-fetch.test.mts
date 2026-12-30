@@ -1126,12 +1126,19 @@ const filter = (h: Harness) =>
   act(async () => {
     void h.table.handleQueryChange({ cluster_id: 2 });
   });
-const starts: [string, (t: TestContext, respond: any) => Promise<Harness>][] = [
-  ['initial', (t, respond) => mount(t, { respond })],
+const starts: [
+  string,
+  (
+    t: TestContext,
+    respond: any,
+    options?: { manual?: boolean }
+  ) => Promise<Harness>
+][] = [
+  ['initial', (t, respond, options) => mount(t, { ...options, respond })],
   [
     'resume',
-    async (t, respond) => {
-      const h = await mount(t);
+    async (t, respond, options) => {
+      const h = await mount(t, options);
       await hide();
       h.respond(respond);
       await show();
@@ -1140,8 +1147,8 @@ const starts: [string, (t: TestContext, respond: any) => Promise<Harness>][] = [
   ],
   [
     'filter',
-    async (t, respond) => {
-      const h = await mount(t);
+    async (t, respond, options) => {
+      const h = await mount(t, options);
       h.respond(respond);
       await filter(h);
       return h;
@@ -1208,4 +1215,52 @@ test('a forbidden resume request does not restart polling', async (t) => {
   await show();
   await h.advance(5000);
   assert.equal(h.fetchPage.mock.callCount(), before + 2);
+});
+
+test('leaving the page before a typed search is applied opens nothing', async (t) => {
+  const h = await mount(t);
+  h.table.handleNameChange({ target: { value: 'late' } });
+  await h.advance(100);
+  await h.dispose();
+  const before = h.fetchPage.mock.callCount();
+  await h.advance(20000);
+  assert.equal(subscriptions.length, 1);
+  assert.ok(subscriptions[0].cancel.mock.callCount() > 0);
+  assert.equal(h.fetchPage.mock.callCount(), before);
+});
+
+for (const [name, start] of starts.filter(([name]) => name !== 'resume')) {
+  test(`replayed rows inserted after a failed ${name} request are corrected once`, async (t) => {
+    const h = await start(t, failWith(500), { manual: false });
+    const before = h.fetchPage.mock.callCount();
+    await h.emit(
+      subscriptions.at(-1)!,
+      [1, 2, 3, 4, 5].map((id) => event(EventType.CREATE, worker(id)))
+    );
+    assert.deepEqual(h.ids, [5, 4, 3]);
+    h.respond(() => response([200, 197, 198]));
+    await h.advance(1000);
+    assert.deepEqual(h.ids, [200, 197, 198]);
+    assert.equal(h.table.dataSource.total, 200);
+    await h.advance(20000);
+    assert.equal(h.fetchPage.mock.callCount(), before + 1);
+  });
+
+  test(`a failing retry of the ${name} request is not repeated`, async (t) => {
+    const h = await start(t, failWith(500), { manual: false });
+    const before = h.fetchPage.mock.callCount();
+    await h.advance(20000);
+    assert.equal(h.fetchPage.mock.callCount(), before + 1);
+  });
+}
+
+test('a filter request failing while hidden is not retried', async (t) => {
+  const h = await mount(t);
+  await hide();
+  h.respond(failWith(500));
+  await filter(h);
+  const before = h.fetchPage.mock.callCount();
+  await h.advance(20000);
+  assert.equal(h.fetchPage.mock.callCount(), before);
+  assert.equal(subscriptions.length, 1);
 });
